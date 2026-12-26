@@ -118,41 +118,180 @@ const MODEL_PREMIUM = MODEL_LIGHT;
 const MODEL_SUPPORTS_TEMPERATURE = false;
 
 // Define Token Limits
-const MAX_THINK_TOKENS = 25000; // The new target maximum for Think modes
+const MAX_THINK_TOKENS = 25000; // Target maximum for UltraThink (owner only)
+const PUBLIC_THINK_TOKENS = 4000; // Target maximum for SuperThink (public)
 const TOKENS_PER_CALL = 3000;    // The requested tokens per API call segment
 const API_HARD_LIMIT = 4096;     // OpenAI's maximum output per call
 
 
-// Define CORS headers
-const corsHeaders = {
-    // Security Note: In production, replace '*' with your actual frontend domain
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+// --- Who may call this server from a browser ---
+const ALLOWED_ORIGINS = [
+    'https://johngresh.org', 'https://www.johngresh.org',
+    'http://johngresh.org', 'http://www.johngresh.org', // the site still answers on plain http
+];
+
+// Usage limits, per UTC day. One unit is about one short AI reply.
+const LIMITS = {
+    chat:  { perVisitor: 40,  everyone: 400 }, // public chat
+    owner: { everyone: 600 },                  // premium mode, needs OWNER_PASSCODE
+    lab:   { everyone: 400 },                  // biology lab, needs LAB_PASSCODE
+    tries: { perVisitor: 20, everyone: 1000 }, // wrong passcodes
 };
+const COST = { chat: 1, publicThink: 8, ownerThink: 20 };
+
+// Size limits. The browser sends the whole conversation, so the server trims it.
+const PUBLIC_SIZE = { body: 256 * 1024, messages: 30, perMessage: 4000, total: 24000 };
+const OWNER_SIZE  = { body: 1024 * 1024, messages: 60, perMessage: 30000, total: 120000 };
+const LAB_CHAT_BODY = 3 * 1024 * 1024;   // may carry one photo
+const LAB_SAVE_BODY = 1900 * 1024;       // D1 holds at most 2 MB in one row
+const LAB_CONTEXT_CHARS = 40000;
+const IMAGE_DATA_URL = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+\/=]+)$/;
+
+// An error whose text is safe to show to the visitor.
+class PublicError extends Error {
+    constructor(status, message) { super(message); this.status = status; }
+}
+
+function isAllowedOrigin(origin, env) {
+    return !!origin && (ALLOWED_ORIGINS.includes(origin) || (!!env.DEV_ORIGIN && origin === env.DEV_ORIGIN));
+}
+
+function withCors(response, origin, env) {
+    const out = new Response(response.body, response);
+    if (isAllowedOrigin(origin, env)) out.headers.set('Access-Control-Allow-Origin', origin);
+    out.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    out.headers.set('Access-Control-Allow-Headers', 'Content-Type');
+    out.headers.set('Vary', 'Origin');
+    out.headers.set('X-Content-Type-Options', 'nosniff');
+    return out;
+}
+
+function json(obj, status) {
+    return new Response(JSON.stringify(obj), { status: status || 200, headers: { 'Content-Type': 'application/json' } });
+}
+
+function errorResponse(error, where) {
+    if (error instanceof PublicError) return json({ success: false, error: error.message }, error.status);
+    console.error(where, error);
+    return json({ success: false, error: 'Something went wrong on the server. Please try again later.' }, 500);
+}
+
+// Read a JSON body, refusing anything larger than maxBytes.
+async function readJson(request, maxBytes) {
+    if (Number(request.headers.get('Content-Length') || 0) > maxBytes) throw new PublicError(413, 'That message is too large.');
+    const reader = request.body ? request.body.getReader() : null;
+    const chunks = []; let size = 0;
+    while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) { await reader.cancel(); throw new PublicError(413, 'That message is too large.'); }
+        chunks.push(value);
+    }
+    const all = new Uint8Array(size); let at = 0;
+    for (const c of chunks) { all.set(c, at); at += c.byteLength; }
+    let body = null;
+    try { body = JSON.parse(new TextDecoder().decode(all)); } catch (e) { /* handled below */ }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new PublicError(400, 'The request was not valid.');
+    return body;
+}
+
+// Compare a passcode with the stored secret without leaking how much of it matched.
+// No secret set means nobody gets in.
+async function passcodeOK(given, secret) {
+    if (typeof given !== 'string' || !given || given.length > 200 || !secret) return false;
+    const enc = new TextEncoder();
+    const [x, y] = await Promise.all([given, secret].map((v) => crypto.subtle.digest('SHA-256', enc.encode(v))));
+    return crypto.subtle.timingSafeEqual(x, y);
+}
+
+// A daily, one-way tag for the visitor's address, so no address is stored.
+async function visitorTag(request, env, day) {
+    let ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+    if (ip.includes(':')) ip = ip.split(':').slice(0, 4).join(':'); // one IPv6 home network = one visitor
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey('raw', enc.encode(env.OPENAI_API_KEY || 'none'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(day + '|' + ip)));
+    return Array.from(sig.slice(0, 12), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function addUse(env, day, bucket, units) {
+    const row = await env.DB.prepare(
+        'INSERT INTO usage_count (day, bucket, used) VALUES (?1, ?2, ?3) ON CONFLICT(day, bucket) DO UPDATE SET used = used + ?3 RETURNING used'
+    ).bind(day, bucket, units).first();
+    return row.used;
+}
+
+// Count this call before any money is spent. If counting fails, the call is refused.
+async function spend(request, env, kind, units) {
+    if (!env.DB) throw new PublicError(503, 'The assistant is not available right now.');
+    const day = new Date().toISOString().slice(0, 10), limit = LIMITS[kind];
+    if (limit.perVisitor) {
+        const mine = await addUse(env, day, kind + ':' + await visitorTag(request, env, day), units);
+        if (mine > limit.perVisitor) throw new PublicError(429, kind === 'tries' ? 'Too many wrong passcodes. Try again tomorrow.' : "You've reached today's message limit. Please come back tomorrow.");
+    }
+    const all = await addUse(env, day, kind + ':everyone', units);
+    if (all > limit.everyone) throw new PublicError(429, "This has reached its limit for today. Please come back tomorrow.");
+    if (all === units) await env.DB.prepare('DELETE FROM usage_count WHERE day < ?1').bind(day).run(); // first use of the day
+}
+
+// A visitor with too many wrong guesses today is refused before the passcode is even compared.
+async function requirePasscode(request, env, given, secret) {
+    if (!env.DB) throw new PublicError(503, 'Sign-on is not available right now.');
+    const day = new Date().toISOString().slice(0, 10);
+    const row = await env.DB.prepare('SELECT used FROM usage_count WHERE day = ?1 AND bucket = ?2')
+        .bind(day, 'tries:' + await visitorTag(request, env, day)).first();
+    if (row && row.used >= LIMITS.tries.perVisitor) throw new PublicError(429, 'Too many wrong passcodes. Try again tomorrow.');
+    if (await passcodeOK(given, secret)) return;
+    await spend(request, env, 'tries', 1);
+    throw new PublicError(401, 'Wrong passcode.');
+}
+
+// Keep only real user/assistant text, newest first, within the size limits.
+function cleanHistory(history, size) {
+    if (!Array.isArray(history)) throw new PublicError(400, 'The request was not valid.');
+    const out = []; let total = 0;
+    for (let i = history.length - 1; i >= 0 && out.length < size.messages; i--) {
+        const m = history[i];
+        if (!m || (m.role !== 'user' && m.role !== 'assistant') || typeof m.content !== 'string') continue;
+        const content = m.content.slice(0, size.perMessage);
+        if (!content.trim()) continue;
+        if (total + content.length > size.total) break;
+        total += content.length;
+        out.unshift({ role: m.role, content });
+    }
+    if (!out.length || out[out.length - 1].role !== 'user') throw new PublicError(400, 'Please type a message first.');
+    return out;
+}
 
 async function handleRequest(request, env) {
-    if (request.method === 'OPTIONS') {
-        return new Response(null, { headers: corsHeaders });
-    }
+    const origin = request.headers.get('Origin');
+    let response;
+    try { response = await route(request, env, origin); } catch (error) { response = errorResponse(error, 'Unhandled error:'); }
+    return withCors(response, origin, env);
+}
+
+async function route(request, env, origin) {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
 
     const url = new URL(request.url);
 
-    if (request.method === 'POST' && url.pathname === '/chat') {
-        return handleChatRequest(request, env);
+    if (request.method === 'POST') {
+        // Other websites may not use this server. (This is not a login: the passcodes and limits are.)
+        if (!isAllowedOrigin(origin, env)) throw new PublicError(403, 'This server only answers johngresh.org.');
+        switch (url.pathname) {
+            case '/chat':          return handleChatRequest(request, env);
+            case '/premium-check': return handlePremiumCheck(request, env);
+            case '/bio-chat':      return handleBioChatRequest(request, env);
+            // --- Cross-device persistence (R2 images + D1 text) ---
+            case '/bio-load':      return handleBioLoad(request, env);
+            case '/bio-save':      return handleBioSave(request, env);
+            case '/bio-image':     return handleBioImageUpload(request, env);
+        }
     }
+    if (request.method === 'GET' && url.pathname.startsWith('/bio-image/')) return handleBioImageGet(env, url);
 
-    if (request.method === 'POST' && url.pathname === '/bio-chat') {
-        return handleBioChatRequest(request, env);
-    }
-
-    // --- Cross-device persistence (R2 images + D1 text) ---
-    if (request.method === 'POST' && url.pathname === '/bio-load')  return handleBioLoad(request, env);
-    if (request.method === 'POST' && url.pathname === '/bio-save')  return handleBioSave(request, env);
-    if (request.method === 'POST' && url.pathname === '/bio-image') return handleBioImageUpload(request, env);
-    if (request.method === 'GET'  && url.pathname.startsWith('/bio-image/')) return handleBioImageGet(env, url);
-
-    return new Response('Not Found', { status: 404, headers: corsHeaders });
+    return new Response('Not Found', { status: 404 });
 }
 
 // Build the Chat Completions request body, handling GPT-5.x parameter differences in one place.
@@ -205,7 +344,7 @@ async function fetchOpenAIResponse(apiKey, model, messages, temperature = 0.7, t
                 console.error("Partial response returned due to API error during continuation.");
                 return accumulatedResponse + "\n\n[Response incomplete due to API error]";
             }
-            throw new Error(`OpenAI API request failed with status ${response.status}`);
+            throw new PublicError(503, 'The assistant is out of service right now. Please try again later.');
         }
 
         const data = await response.json();
@@ -236,10 +375,13 @@ async function fetchOpenAIResponse(apiKey, model, messages, temperature = 0.7, t
 // --- Main Chat Handler ---
 async function handleChatRequest(request, env) {
     try {
-        const body = await request.json();
-        const history = body.history || [];
-        const usePremiumModel = body.usePremiumModel === true; // JohnOnly access
+        const body = await readJson(request, OWNER_SIZE.body);
+        const usePremiumModel = body.usePremiumModel === true; // JohnOnly access, checked on the next line
+        if (usePremiumModel) await requirePasscode(request, env, body.code, env.OWNER_PASSCODE);
         const useThinkMode = body.ultraThink === true; // SuperThink or UltraThink checkbox
+        const history = cleanHistory(body.history, usePremiumModel ? OWNER_SIZE : PUBLIC_SIZE);
+        if (usePremiumModel) await spend(request, env, 'owner', useThinkMode ? COST.ownerThink : COST.chat);
+        else await spend(request, env, 'chat', useThinkMode ? COST.publicThink : COST.chat);
 
         const apiKey = env.OPENAI_API_KEY;
         if (!apiKey) {
@@ -333,7 +475,7 @@ async function handleChatRequest(request, env) {
             }
 
             // --- PHASE 4: FINAL OUTPUT (Sequential with Continuation) ---
-            // This phase uses the continuation logic to generate up to 25000 tokens.
+            // This phase uses the continuation logic for a long answer.
             let finalizerInput = `User Query: "${userQuery}"\n\n--- Refined Responses ---\n`;
             refinedResponses.forEach((res, i) => {
                 finalizerInput += `[Refined Instance ${i + 1}]: ${res}\n\n`;
@@ -344,8 +486,7 @@ async function handleChatRequest(request, env) {
                 { role: "user", content: finalizerInput }
             ];
 
-            // Request the maximum token count (25000)
-            const finalOutput = await fetchOpenAIResponse(apiKey, thinkModel, finalizerMessages, 0.6, MAX_THINK_TOKENS);
+            const finalOutput = await fetchOpenAIResponse(apiKey, thinkModel, finalizerMessages, 0.6, usePremiumModel ? MAX_THINK_TOKENS : PUBLIC_THINK_TOKENS);
 
             if (!finalOutput) {
                 throw new Error("ThinkMode Phase 4 failed: Finalizer module failed.");
@@ -374,26 +515,30 @@ async function handleChatRequest(request, env) {
         }
 
         // Return the response
-        return new Response(JSON.stringify(responsePayload), {
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        });
+        return json(responsePayload);
 
     } catch (error) {
-        console.error("Error handling chat request:", error);
-        return new Response(JSON.stringify({ success: false, error: error.message }), {
-            status: 500,
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        });
+        return errorResponse(error, "Error handling chat request:");
     }
+}
+
+// Lets the page check the owner's passcode before switching to premium mode.
+async function handlePremiumCheck(request, env) {
+    const body = await readJson(request, 4096);
+    await requirePasscode(request, env, body.code, env.OWNER_PASSCODE);
+    return json({ success: true });
 }
 
 // --- W Firm Biology Mass Intelligence chat handler ---
 async function handleBioChatRequest(request, env) {
     try {
-        const body = await request.json();
-        const history = body.history || [];
-        const memoryContext = body.memoryContext || "";
+        const body = await readJson(request, LAB_CHAT_BODY);
+        await requirePasscode(request, env, body.code, env.LAB_PASSCODE);
+        const history = cleanHistory(body.history, PUBLIC_SIZE);
+        const memoryContext = typeof body.memoryContext === 'string' ? body.memoryContext.slice(0, LAB_CONTEXT_CHARS) : "";
         const image = body.image || null; // optional data URL (vision)
+        if (image && !(typeof image === 'string' && IMAGE_DATA_URL.test(image))) throw new PublicError(400, 'That photo could not be read.');
+        await spend(request, env, 'lab', COST.chat);
 
         const apiKey = env.OPENAI_API_KEY;
         if (!apiKey) {
@@ -429,27 +574,16 @@ async function handleBioChatRequest(request, env) {
             throw new Error("Failed to generate a response from the biology assistant.");
         }
 
-        return new Response(JSON.stringify({ success: true, response: assistantResponse }), {
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        });
+        return json({ success: true, response: assistantResponse });
 
     } catch (error) {
-        console.error("Error handling bio chat request:", error);
-        return new Response(JSON.stringify({ success: false, error: error.message }), {
-            status: 500,
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        });
+        return errorResponse(error, "Error handling bio chat request:");
     }
 }
 
 // --- Persistence helpers + handlers (D1 table 'lab_memory' + R2 binding 'LAB_IMAGES') ---
-function bioJson(obj, status){
-    return new Response(JSON.stringify(obj), { status: status || 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
-}
-function bioCodeOK(body, env){ return !!body && body.code === (env.BIO_ACCESS_CODE || "ROSEBUD"); }
 function dataUrlToBytes(dataUrl){
-    if (typeof dataUrl !== "string") return null;
-    const m = /^data:([^;]+);base64,(.*)$/.exec(dataUrl);
+    const m = typeof dataUrl === "string" ? IMAGE_DATA_URL.exec(dataUrl) : null; // real image types only
     if (!m) return null;
     const bin = atob(m[2]); const len = bin.length; const bytes = new Uint8Array(len);
     for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
@@ -458,50 +592,53 @@ function dataUrlToBytes(dataUrl){
 
 async function handleBioLoad(request, env){
     try {
-        const body = await request.json();
-        if (!bioCodeOK(body, env)) return bioJson({ success:false, error:"unauthorized" }, 401);
-        if (!env.DB) return bioJson({ success:true, memory:null, note:"D1 not configured" });
+        const body = await readJson(request, 4096);
+        await requirePasscode(request, env, body.code, env.LAB_PASSCODE);
+        if (!env.DB) return json({ success:true, memory:null, note:"D1 not configured" });
         const row = await env.DB.prepare("SELECT data FROM lab_memory WHERE id = ?").bind("default").first();
         const memory = (row && row.data) ? JSON.parse(row.data) : null;
-        return bioJson({ success:true, memory: memory });
-    } catch (e) { return bioJson({ success:false, error:e.message }, 500); }
+        return json({ success:true, memory: memory });
+    } catch (e) { return errorResponse(e, "Error loading lab records:"); }
 }
 
 async function handleBioSave(request, env){
     try {
-        const body = await request.json();
-        if (!bioCodeOK(body, env)) return bioJson({ success:false, error:"unauthorized" }, 401);
-        if (!env.DB) return bioJson({ success:false, error:"D1 not configured" }, 503);
-        const data = JSON.stringify(body.memory || {});
+        const body = await readJson(request, LAB_SAVE_BODY);
+        await requirePasscode(request, env, body.code, env.LAB_PASSCODE);
+        if (!env.DB) return json({ success:false, error:"D1 not configured" }, 503);
+        const memory = body.memory;
+        if (!memory || typeof memory !== "object" || !memory.people || typeof memory.people !== "object" || Array.isArray(memory.people)) {
+            throw new PublicError(400, "Those lab records were not valid.");
+        }
         await env.DB.prepare("INSERT INTO lab_memory (id, data, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET data = ?2, updated_at = ?3")
-            .bind("default", data, Date.now()).run();
-        return bioJson({ success:true });
-    } catch (e) { return bioJson({ success:false, error:e.message }, 500); }
+            .bind("default", JSON.stringify(memory), Date.now()).run();
+        return json({ success:true });
+    } catch (e) { return errorResponse(e, "Error saving lab records:"); }
 }
 
 async function handleBioImageUpload(request, env){
     try {
-        const body = await request.json();
-        if (!bioCodeOK(body, env)) return bioJson({ success:false, error:"unauthorized" }, 401);
-        if (!env.LAB_IMAGES) return bioJson({ success:false, error:"R2 not configured" }, 503);
+        const body = await readJson(request, LAB_CHAT_BODY);
+        await requirePasscode(request, env, body.code, env.LAB_PASSCODE);
+        if (!env.LAB_IMAGES) return json({ success:false, error:"R2 not configured" }, 503);
         const parsed = dataUrlToBytes(body.dataUrl);
-        if (!body.id || !parsed) return bioJson({ success:false, error:"bad image" }, 400);
+        if (typeof body.id !== "string" || !/^[a-z0-9]{6,40}$/.test(body.id) || !parsed) throw new PublicError(400, "That photo could not be read.");
         await env.LAB_IMAGES.put("img/" + body.id, parsed.bytes, { httpMetadata: { contentType: parsed.contentType } });
-        return bioJson({ success:true, id: body.id });
-    } catch (e) { return bioJson({ success:false, error:e.message }, 500); }
+        return json({ success:true, id: body.id });
+    } catch (e) { return errorResponse(e, "Error saving lab photo:"); }
 }
 
 async function handleBioImageGet(env, url){
     try {
-        if (!env.LAB_IMAGES) return new Response("R2 not configured", { status:503, headers: corsHeaders });
+        if (!env.LAB_IMAGES) return new Response("R2 not configured", { status:503 });
         const id = url.pathname.slice("/bio-image/".length);
         const obj = await env.LAB_IMAGES.get("img/" + id);
-        if (!obj) return new Response("Not found", { status:404, headers: corsHeaders });
-        const headers = new Headers(corsHeaders);
+        if (!obj) return new Response("Not found", { status:404 });
+        const headers = new Headers();
         headers.set("Content-Type", (obj.httpMetadata && obj.httpMetadata.contentType) || "image/jpeg");
         headers.set("Cache-Control", "public, max-age=31536000, immutable");
         return new Response(obj.body, { headers: headers });
-    } catch (e) { return new Response("error", { status:500, headers: corsHeaders }); }
+    } catch (e) { return new Response("error", { status:500 }); }
 }
 
 // Entry point for the Cloudflare Worker

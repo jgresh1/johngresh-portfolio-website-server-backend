@@ -3,8 +3,9 @@ main = "src/index.js"
 # Ensure this date is current or future
 compatibility_date = "2025-09-28"
 
-[vars]
-BIO_ACCESS_CODE = "ROSEBUD"
+# Passcodes are Cloudflare secrets, never in this file:
+#   wrangler secret put LAB_PASSCODE     (biology lab sign-on)
+#   wrangler secret put OWNER_PASSCODE   (premium chat mode)
 
 # === Cross-device persistence for the W Firm Biology lab ===
 # D1 holds the cohort memory (people, lab sessions, results) AND, until R2 is enabled,

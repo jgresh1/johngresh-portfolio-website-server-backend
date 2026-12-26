@@ -38,9 +38,8 @@ Use the worker name your live site actually calls — **`serverbackend`** (the s
 ($5/mo) if request volume ever outgrows 100k/day.
 
 ## Security (demo-grade — read before production)
-- Writes are gated by the shared `BIO_ACCESS_CODE` (`ROSEBUD`), which is visible in client JS.
-  Fine for a demo; **not real auth**. To rotate it, change `[vars] BIO_ACCESS_CODE` in
-  `wrangler.toml` (and `ACCESS_CODE` in `biology-lab.html`) and redeploy.
+- The lab passcode is the Cloudflare secret `LAB_PASSCODE`; the server checks it on every lab call and it is
+  never in the page or this repo. To change it: `npx wrangler secret put LAB_PASSCODE --name serverbackend`.
 - `GET /bio-image/<id>` is unauthenticated (ids are unguessable). For production, gate it.
 - The memory is a single shared "cohort:default" document with last-write-wins. Fine for a
   small cohort/demo; a multi-writer production setup should use per-record rows.
