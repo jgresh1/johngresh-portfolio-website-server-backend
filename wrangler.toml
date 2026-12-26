@@ -3,6 +3,10 @@ main = "src/index.js"
 # Ensure this date is current or future
 compatibility_date = "2025-09-28"
 
+# Old versions must not stay reachable at their own preview addresses.
+workers_dev = true
+preview_urls = false
+
 # Passcodes are Cloudflare secrets, never in this file:
 #   wrangler secret put LAB_PASSCODE     (biology lab sign-on)
 #   wrangler secret put OWNER_PASSCODE   (premium chat mode)
